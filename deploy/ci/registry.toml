@@ -1,0 +1,6 @@
+# Образец записи avgrebenkin.com в реестре проектов конвейера на сервере. Ставится под talisi-ci:
+#   install -m 600 registry.toml ~/.config/talisi-ci/projects/avgrebenkin.toml
+# Имя файла — имя проекта (`ci run -p avgrebenkin …`). Репозиторий публичный — читается по https,
+# ключ развёртывания не нужен.
+repo = "https://github.com/alexstich/avgrebenkin.com.git"
+config_dir = "deploy/ci"

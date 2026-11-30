@@ -1,0 +1,14 @@
+# avgrebenkin.com в общем конвейере на сервере — том же, что у Talisi и speak-y.com (deploy/README.md).
+# Конвейер — `deploy/ci` репозитория Talisi под пользователем `talisi-ci`; этот файл, parts.toml и
+# runner.Dockerfile он читает из ветки `main` этого репозитория, поэтому правка здесь действует только
+# после вливания. Реестр на сервере — `~talisi-ci/.config/talisi-ci/projects/avgrebenkin.toml`
+# (образец — registry.toml рядом).
+#
+# Конвейер только проверяет и ставит статусы на коммиты PR и main. Выкладывает не он, а
+# deploy/avgrebenkin-release под admin: забирает main сам и прогоняет ту же проверку ссылок перед rsync.
+
+merge_prefix = "claude/"      # ветки claude/* проверяются слиянием с текущим main
+runner_image = "avgrebenkin-ci-runner"
+runner_dockerfile = "runner.Dockerfile"
+statuses = true               # статусы коммитов: server/links, server/research, server/gate
+status_prefix = "server"

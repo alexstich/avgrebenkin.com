@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# =============================================================================
+# avgrebenkin-release — выкладка avgrebenkin.com на хосте, без GitHub Actions.
+#
+# Схема — deploy/README.md. Работает под admin (владелец корня сайта). Свой
+# голый клон репозитория (публичный, по https); коммит из main → git archive во
+# временный каталог → deploy/check-site.py этого коммита → rsync в корень сайта
+# с теми же исключениями, что были в .github/workflows/deploy.yml → главная
+# снаружи отдаёт index.html коммита.
+#
+#   deploy [ref]      выложить ref (по умолчанию main); только коммиты из main
+#   rollback          прошлая успешная выкладка из журнала
+#   auto              cron раз в минуту: main сдвинулся → выложить
+#   status            что выложено и что в main
+#   history [n]       последние выкладки
+#   log <n>           журнал выкладки n
+#   self-update       bin/ — из main своего клона
+#
+# Коды возврата: 0 — выложено (или нечего делать), 2 — коммит не из main,
+# 3 — проверка ссылок красная, 4 — выкладка уже идёт, 1 — ошибка.
+# Последняя строка — RESULT commit=… status=deployed|failed|rolled-back n=….
+#
+# Файлы, которых больше нет в репозитории, на сервере не удаляются (без
+# --delete): в корне сайта лежат и вещи не из репозитория.
+# =============================================================================
+set -euo pipefail
+
+ROOT="${RELEASE_ROOT:-$HOME/avgrebenkin-release}"
+REPO="${RELEASE_REPO:-https://github.com/alexstich/avgrebenkin.com.git}"
+SITE_ROOT="${RELEASE_SITE_ROOT:-/var/www/avgrebenkin.com}"
+PUBLIC_URL="${RELEASE_PUBLIC_URL:-https://avgrebenkin.com}"
+CHECK_OUTSIDE="${RELEASE_CHECK_OUTSIDE:-1}"
+MIRROR="$ROOT/mirror.git"
+JOURNAL="$ROOT/log.tsv"
+DEPLOYS="$ROOT/deploys"
+CURRENT="$ROOT/current"
+WHO="${RELEASE_WHO:-${USER:-admin}}"
+# Синхронно с EXCLUDE в deploy/check-site.py: наружу — только то, что отдаёт веб-сервер.
+RSYNC_EXCLUDE=('.git*' '.github/' '.claude/' 'deploy/' '.DS_Store' '__pycache__/' 'research/*/src/' '*.py' '*.md')
+
+log() { echo "[release $(date -u +%H:%M:%S)] $*"; }
+die() { log "$1" >&2; exit "${2:-1}"; }
+now() { date -u +%Y-%m-%dT%H:%M:%S+00:00; }
+
+git_m() { git --git-dir "$MIRROR" "$@"; }
+
+fetch() {
+  mkdir -p "$ROOT"
+  if [ ! -d "$MIRROR" ]; then
+    git init -q --bare "$MIRROR"
+    git_m remote add origin "$REPO"
+  fi
+  git_m fetch -q --prune origin '+refs/heads/*:refs/heads/*'
+}
+
+resolve() {
+  local ref="$1"
+  [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ && "$ref" != *..* && "$ref" != -* ]] || die "недопустимый ref: $ref" 1
+  git_m rev-parse --verify -q "refs/heads/$ref^{commit}" 2>/dev/null \
+    || git_m rev-parse --verify -q "$ref^{commit}" 2>/dev/null \
+    || die "нет ветки или коммита $ref в $REPO" 2
+}
+
+telegram() {  # telegram <ok|fail|rollback> <sha> <text>
+  local f="$ROOT/telegram.env"
+  [ -f "$f" ] || return 0
+  # shellcheck disable=SC1090
+  ( set -a; . "$f"; set +a
+    [ -n "${TELEGRAM_BOT_TOKEN:-}" ] && [ -n "${TELEGRAM_CHAT_ID:-}" ] || exit 0
+    subject=$(git_m log -1 --format=%s "$2" 2>/dev/null | cut -c1-120 | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g')
+    case "$1" in
+      ok) head="🌐 avgrebenkin.com deployed" ;;
+      rollback) head="↩️ avgrebenkin.com rolled back" ;;
+      *) head="❌ avgrebenkin.com deploy FAILED" ;;
+    esac
+    text="<b>${head}</b>
+
+<code>${2:0:7}</code>
+💬 ${subject}
+👤 ${WHO}
+
+$3"
+    curl -s -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+      --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+      --data-urlencode "parse_mode=HTML" \
+      --data-urlencode "text=${text}" \
+      --data-urlencode "disable_web_page_preview=true" >/dev/null || true
+  )
+}
+
+journal() {  # journal <n> <ref> <sha> <status> <action>
+  [ -f "$JOURNAL" ] || printf 'n\ttime\twho\taction\tref\tcommit\tstatus\n' > "$JOURNAL"
+  printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$(now)" "$WHO" "$5" "$2" "$3" "$4" >> "$JOURNAL"
+}
+
+next_n() {
+  local n=0
+  [ -f "$JOURNAL" ] && n=$(tail -n +2 "$JOURNAL" | wc -l)
+  echo $((n + 1))
+}
+
+on_deploy_exit() {
+  local rc=$?
+  [ -n "${WORK:-}" ] && rm -rf "$WORK"
+  [ -n "${D_N:-}" ] && [ "${D_DONE:-0}" != 1 ] || return 0
+  journal "$D_N" "$D_REF" "$D_SHA" failed "$D_ACTION"
+  telegram fail "$D_SHA" "выкладка $D_N оборвалась · avgrebenkin-release log $D_N"
+  echo "RESULT commit=$D_SHA status=failed n=$D_N"
+  exit "$rc"
+}
+
+# do_deploy <ref> <sha> <action: deploy|rollback>
+do_deploy() {
+  local ref="$1" sha="$2" action="$3" n rc=0 want got i ex=()
+  n=$(next_n)
+  mkdir -p "$DEPLOYS"
+  exec > >(tee -a "$DEPLOYS/$n.log") 2>&1
+  D_N=$n D_REF=$ref D_SHA=$sha D_ACTION=$action D_DONE=0
+  trap on_deploy_exit EXIT
+  log "выкладка $n: $ref ($sha), $action, кто: $WHO"
+  [ -d "$SITE_ROOT" ] || die "нет корня сайта $SITE_ROOT" 1
+
+  WORK=$(mktemp -d "$ROOT/work.XXXXXX")
+  git_m archive --format=tar "$sha" | tar -x -C "$WORK"
+  if [ -f "$WORK/deploy/check-site.py" ]; then
+    python3 -I "$WORK/deploy/check-site.py" "$WORK" || { log "битые ссылки — выкладки нет"; exit 3; }
+  else
+    log "в коммите нет deploy/check-site.py (до переезда на сервер) — без проверки ссылок"
+  fi
+
+  for i in "${RSYNC_EXCLUDE[@]}"; do ex+=(--exclude="$i"); done
+  # --checksum: у файлов из архива время коммита, сверка по содержимому надёжнее.
+  # --delay-updates: новые файлы встают на место разом в конце, а не посреди выкладки.
+  rsync -rl --checksum --delay-updates --itemize-changes --chmod=D755,F644 "${ex[@]}" \
+    "$WORK/" "${SITE_ROOT%/}/" | sed -n '1,200p'
+  echo "$sha" > "$CURRENT"
+
+  if [ "$CHECK_OUTSIDE" = 1 ]; then
+    want=$(sha256sum "$WORK/index.html" | cut -d' ' -f1)
+    rc=1
+    for i in 1 2 3 4 5 6; do
+      got=$(curl -fsSL --max-time 20 -H 'Cache-Control: no-cache' "$PUBLIC_URL/?deploy=${sha:0:7}" | sha256sum | cut -d' ' -f1) || got=
+      if [ "$got" = "$want" ]; then rc=0; log "снаружи: $PUBLIC_URL отдаёт index.html из ${sha:0:7}"; break; fi
+      sleep 10
+    done
+    [ "$rc" = 0 ] || log "снаружи: $PUBLIC_URL отдаёт не тот index.html, что в коммите (кэш или не тот корень)"
+  fi
+
+  local status=deployed tg=ok
+  if [ "$rc" != 0 ]; then status=failed; tg=fail
+  elif [ "$action" = rollback ]; then status=rolled-back; tg=rollback; fi
+  D_DONE=1
+  journal "$n" "$ref" "$sha" "$status" "$action"
+  telegram "$tg" "$sha" "выкладка $n · avgrebenkin-release log $n"
+  echo "RESULT commit=$sha status=$status n=$n"
+  [ "$rc" = 0 ] || exit 1
+}
+
+with_lock() {
+  mkdir -p "$ROOT"
+  exec 8> "$ROOT/release.lock"
+  flock -n 8 || { echo "RESULT status=busy"; die "выкладка уже идёт" 4; }
+}
+
+cmd_deploy() {
+  local ref="${1:-main}" sha
+  with_lock
+  fetch
+  sha=$(resolve "$ref")
+  git_m merge-base --is-ancestor "$sha" refs/heads/main || die "выкладываются только коммиты из main; $ref ($sha) в main нет" 2
+  do_deploy "$ref" "$sha" deploy
+}
+
+cmd_rollback() {
+  local cur sha
+  with_lock
+  fetch
+  cur=$(cat "$CURRENT" 2>/dev/null || true)
+  sha=$(awk -F'\t' -v c="$cur" 'NR > 1 && $7 != "failed" && $6 != c { s = $6 } END { print s }' "$JOURNAL" 2>/dev/null || true)
+  [ -n "$sha" ] || die "в журнале нет прошлой успешной выкладки, кроме нынешней" 2
+  do_deploy rollback "$sha" rollback
+}
+
+# auto: main сдвинулся с выложенного — выложить. Коммит, на котором выкладка уже упала, сам не
+# повторяется (следующий коммит в main или ручной deploy).
+cmd_auto() {
+  local sha
+  mkdir -p "$ROOT"
+  exec 8> "$ROOT/release.lock"
+  flock -n 8 || exit 0
+  fetch
+  sha=$(git_m rev-parse refs/heads/main)
+  [ "$(cat "$CURRENT" 2>/dev/null || true)" = "$sha" ] && exit 0
+  if awk -F'\t' -v s="$sha" 'NR > 1 && $6 == s && $7 == "failed" { f = 1 } END { exit !f }' "$JOURNAL" 2>/dev/null; then
+    exit 0
+  fi
+  ( WHO=auto; do_deploy main "$sha" deploy ) || true
+}
+
+cmd_status() {
+  local cur
+  cur=$(cat "$CURRENT" 2>/dev/null || true)
+  echo "выложено: ${cur:-нет}"
+  [ -d "$MIRROR" ] && echo "main:     $(git_m rev-parse refs/heads/main 2>/dev/null) (на момент последнего fetch)"
+  return 0
+}
+
+cmd_self_update() {
+  fetch
+  mkdir -p "$ROOT/bin"
+  git_m show "refs/heads/main:deploy/avgrebenkin-release" > "$ROOT/bin/.avgrebenkin-release.new"
+  chmod 755 "$ROOT/bin/.avgrebenkin-release.new"
+  mv "$ROOT/bin/.avgrebenkin-release.new" "$ROOT/bin/avgrebenkin-release"
+  log "bin/ — из main $(git_m rev-parse --short refs/heads/main)"
+}
+
+case "${1:-}" in
+  deploy) [ $# -le 2 ] || die "deploy [ref]" 1; cmd_deploy "${2:-main}" ;;
+  rollback) cmd_rollback ;;
+  auto) cmd_auto ;;
+  status) cmd_status ;;
+  history) [ -f "$JOURNAL" ] && { head -1 "$JOURNAL"; tail -n +2 "$JOURNAL" | tail -n "${2:-15}"; } || echo "журнал пуст" ;;
+  log) [[ "${2:-}" =~ ^[0-9]+$ ]] || die "log <n>" 1; cat "$DEPLOYS/$2.log" ;;
+  self-update) cmd_self_update ;;
+  *) sed -n '2,25p' "$0"; exit 1 ;;
+esac

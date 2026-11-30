@@ -1,3 +1,4 @@
+# ОТКЛЮЧЕНО 30.11.2026 — см. deploy/README.md
 # Выкладка сайта на сервер при каждом пуше в main.
 #
 # Сайт статический: собирать нечего, rsync по SSH кладёт файлы репозитория в корень
@@ -15,9 +16,9 @@
 
 name: Deploy
 
+# ОТКЛЮЧЕНО 30.11.2026: выкладка — на сервере (deploy/README.md, deploy/avgrebenkin-release под admin).
+# Оставлен ручной запуск на случай, если серверная выкладка недоступна.
 on:
-  push:
-    branches: [main]
   workflow_dispatch:
 
 concurrency:

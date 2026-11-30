@@ -1,0 +1,17 @@
+# Части прогона avgrebenkin.com в конвейере на сервере. Сайт статический: собирать нечего,
+# проверяется то, что уйдёт на сервер. Прогон — секунды, поэтому пути не фильтруются.
+
+always_all = true
+
+# Каждая своя ссылка (href, src, srcset, og:image, sitemap.xml) ведёт на выкладываемый файл.
+# Её же deploy/avgrebenkin-release прогоняет перед rsync: красная — выкладки нет.
+[[part]]
+name = "links"
+cmd = "python3 -I deploy/check-site.py"
+
+# research/*/src/check.py — сверка переводов исследований с английским. Только отчёт: расхождения
+# бывают осознанными (числа в CJK пишутся иначе), решает автор, а не конвейер.
+[[part]]
+name = "research"
+cmd = "bash deploy/check-research.sh"
+advisory = true
